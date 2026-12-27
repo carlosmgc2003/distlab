@@ -652,6 +652,41 @@ for "before the first record").
 The model reads no virtual time and imports no runtime module, catalog, or
 React; the main-thread boundary walk checks it.
 
+## Store card and key-value movement
+
+RFC 0003 K3 (#242) defines two pure presentation models. Rendering and
+playback integration are separate.
+
+`storeCards` in `apps/web/src/kv-card.ts` takes a key history reading and a record
+index by ID. It ignores causes later than the reading position.
+Each store retains its hidden change count and
+shows its first four live entries in key order. `more` counts the rest. A
+hidden value is absent from the entry. For a live segment with an expiry,
+`remaining` is `(expiresAt - now) / (expiresAt - start)`, using the reading's
+stored time and the segment's start. The fraction stays within [0, 1] and
+is zero for a nonpositive lifetime.
+
+The card keeps a removed entry in `ended` only at its closing record ID,
+with its end time and cause (`expired`, `deleted`, or `compareAndDelete`).
+An overwrite shows the new value. At a `kv.*` record the affected card's
+`effect` carries the visible key and operation and the K1 writer, except
+that expiry has no caller and omits the writer. The record types `kv.read`
+and `kv.expired` identify `get` and `expired` directly. Only a
+`kv.condition.failed` effect sets `conditionFailed` to true.
+
+`kvMovements` in `apps/web/src/kv-movement.ts` reads stored records in
+sequence and the set of owners classified by `isSharedStore`. Each cue
+names its observation.
+
+- Expiry always produces a `no-caller` cue on the store without travel.
+- A shared store receives the card effect on its own node. The existing
+  network request already represents travel.
+- Other operations move from the owner to `resource:kv:<owner>` with kind
+  `kv`, the visible operation and a flag for `kv.condition.failed`.
+
+Both models are pure and import no runtime module, catalog or React.
+The main-thread boundary walk covers both modules.
+
 ## Guardrails
 
 - No changes to `@distlab/contracts` types; no new worker commands; review
