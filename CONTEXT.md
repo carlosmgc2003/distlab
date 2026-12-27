@@ -30,6 +30,10 @@ reader needs before changing code, and the vocabulary used when discussing them.
   payload is never reconstructed. An entry ends at its stored `expiresAt`, even
   before the `kv.expired` record at the same time. The writer is the sender of
   the request named by the record's `causationId`, or else the store's owner.
+- A **key role** describes what a key is for. The first matching exact key or
+  prefix declared for the writer’s model and version determines the role of
+  each segment. If the sender has no match, the store owner’s role applies
+  (for example, a local cache fill). Lenses use it to interpret stored records at the playhead.
 - **Key lanes** (`apps/web/src/kv-lanes.ts`, RFC 0003 K2) is the time chart of
   the keyspace built from key history: one row per key, grouped by store and by
   the prefix before the key's first `:`, with a bar per value held and a mark
