@@ -127,7 +127,7 @@ function sameValue(a: KeySegment, b: KeySegment): boolean {
 }
 
 /** A canonical encoding: object keys in code-point order, so `{ a, b }` and `{ b, a }` are equal. */
-function canonical(value: CanonicalValue): string {
+export function canonical(value: CanonicalValue): string {
   if (Array.isArray(value)) return `[${value.map(item => canonical(item)).join(",")}]`;
   if (value !== null && typeof value === "object") {
     const record = value as Readonly<Record<string, CanonicalValue>>;
