@@ -5,7 +5,7 @@ import test from "node:test";
 import type { KeyValueDefinition, Observation, RuntimeProjectionSet } from "@distlab/contracts";
 import { simulationTime } from "@distlab/contracts";
 import { keyHistory } from "../src/kv-history.ts";
-import type { KeyHistoryReading } from "../src/kv-history.ts";
+import type { KeyClosing, KeyHistoryReading, KeySegment } from "../src/kv-history.ts";
 import { compareKeyHistories } from "../src/kv-compare.ts";
 import { scenarios } from "../src/scenarios.ts";
 import { WorkerAdapter } from "../src/worker/adapter.ts";
@@ -23,9 +23,9 @@ async function history(id: string): Promise<KeyHistoryReading> {
 }
 
 let sequence = 0;
-function changed(key: string, value: Observation["data"] | undefined, time: number, operation = "set", extra: Record<string, unknown> = {}): Observation {
+function changed(key: string, value: Observation["data"] | undefined, time: number, operation = "set"): Observation {
   sequence += 1;
-  const data = value === undefined ? { key, operation } : { key, operation, before: { present: false }, after: { present: true, value }, ...extra };
+  const data = value === undefined ? { key, operation } : { key, operation, before: { present: false }, after: { present: true, value } };
   return { schemaVersion: 1, id: `o${sequence}`, time: simulationTime(time), sequence, type: "kv.changed", source: "kv", data } as Observation;
 }
 const read = (observations: readonly Observation[]): KeyHistoryReading =>
@@ -97,4 +97,105 @@ test("the module is pure: it names no DOM node, host timer, clock, catalog, Reac
   const forbidden = /\b(?:Date\.now|performance\.now|setTimeout|setInterval|Math\.random|fetch|document|window|localStorage|sessionStorage|Worker|react|i18n|Messages)\b/;
   const body = readFileSync(source, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
   assert.doesNotMatch(body, forbidden);
+});
+
+function segment(value: KeySegment["value"], end?: number, cause: KeyClosing = "expired"): KeySegment {
+  return {
+    key: "k", start: simulationTime(5), startId: "o1", opening: "set", writer: "kv",
+    visible: value !== undefined,
+    ...(value === undefined ? {} : { value }),
+    ...(end === undefined ? {} : { end: { time: simulationTime(end), cause, recordId: null } }),
+  };
+}
+
+function reading(...segments: KeySegment[]): KeyHistoryReading {
+  return {
+    positionId: null, time: simulationTime(25),
+    stores: [{ owner: "kv", hiddenChanges: 0, keys: [{ key: "k", segments, marks: [] }] }],
+  };
+}
+
+function differences(earlier: KeyHistoryReading, current: KeyHistoryReading) {
+  return compareKeyHistories(earlier, current).stores[0]!.keys[0]!.differences;
+}
+
+test("same-start matches cannot explain another segment's difference", () => {
+  const overwritten = segment(0, 5, "overwrite");
+  const earlier = segment(1, 25);
+  assert.deepEqual(differences(reading(overwritten, earlier), reading(overwritten, segment(1, 15))), [
+    { side: "earlier", index: 1, kind: "end" },
+    { side: "current", index: 1, kind: "end" },
+  ]);
+  const deleted = segment(0, 5, "delete");
+  assert.deepEqual(differences(reading(deleted, earlier), reading(deleted)), [
+    { side: "earlier", index: 1, kind: "only-here" },
+  ]);
+  assert.deepEqual(differences(reading(earlier), reading(overwritten, segment(1, 15))), [
+    { side: "earlier", index: 0, kind: "end" },
+    { side: "current", index: 0, kind: "value" },
+    { side: "current", index: 1, kind: "end" },
+  ]);
+});
+
+test("zero-duration segments match once, with exact visible pairs first", () => {
+  const one = segment(1, 5, "overwrite");
+  const hidden = segment(undefined, 5, "overwrite");
+  const two = segment(2, 5, "overwrite");
+  const comparison = compareKeyHistories(reading(one, one), reading(one));
+  assert.equal(comparison.equal, false);
+  assert.deepEqual(comparison.stores[0]!.keys[0]!.differences, [{ side: "earlier", index: 1, kind: "only-here" }]);
+  assert.deepEqual(differences(reading(hidden, one), reading(one)), [{ side: "earlier", index: 0, kind: "only-here" }]);
+  assert.deepEqual(differences(reading(hidden, one), reading(one, two)), []);
+  assert.deepEqual(differences(reading(hidden, one), reading(hidden, two)), []);
+});
+
+test("earlier-only stores follow all current stores", () => {
+  const current = read([]);
+  const comparison = compareKeyHistories(reading(segment(1)), {
+    ...current, stores: ["z", "a"].map(owner => ({ ...current.stores[0]!, owner })),
+  });
+  assert.equal(comparison.equal, false);
+  assert.deepEqual(comparison.stores.map(store => store.owner), ["z", "a", "kv"]);
+  assert.deepEqual(comparison.stores[2]!.keys[0]!.differences, [{ side: "earlier", index: 0, kind: "only-here" }]);
+});
+
+test("empty histories retain declared stores and keys without differences", () => {
+  const empty = { ...read([]), stores: [] };
+  assert.deepEqual(compareKeyHistories(empty, empty), { equal: true, stores: [] });
+  assert.deepEqual(compareKeyHistories(empty, read([])), { equal: true, stores: [{ owner: "kv", keys: [] }] });
+  assert.deepEqual(compareKeyHistories(read([]), reading()), {
+    equal: true, stores: [{ owner: "kv", keys: [{ key: "k", earlier: [], current: [], differences: [] }] }],
+  });
+});
+
+test("visibility is symmetric and never masks a different closing time, cause or open end", () => {
+  const hidden = reading(segment(undefined, 15));
+  const visible = reading(segment(1, 15));
+  assert.deepEqual(differences(hidden, visible), []);
+  assert.deepEqual(differences(visible, hidden), []);
+  assert.deepEqual(differences(hidden, reading(segment(undefined, 15))), []);
+  for (const other of [reading(segment(1, 15, "delete")), reading(segment(1)), reading(segment(undefined, 25))]) {
+    assert.deepEqual(differences(visible, other), [
+      { side: "earlier", index: 0, kind: "end" }, { side: "current", index: 0, kind: "end" },
+    ]);
+  }
+});
+
+test("canonical primitives remain distinct, including null and a missing visible value", () => {
+  const values = [null, false, 0, "", "0", "null"];
+  for (const a of values) {
+    for (const b of values) {
+      assert.equal(compareKeyHistories(reading(segment(a)), reading(segment(b))).equal, a === b);
+    }
+  }
+  assert.equal(compareKeyHistories(reading({ ...segment(undefined), visible: true }), reading(segment(null))).equal, false);
+});
+
+test("comparison is deterministic and preserves both inputs", () => {
+  const earlier = reading(segment(undefined, 5, "overwrite"), segment({ b: 1, a: 2 }, 25));
+  const current = reading(segment(1, 5, "overwrite"), segment({ a: 2, b: 1 }, 15));
+  const inputs = structuredClone([earlier, current]);
+  const first = structuredClone(compareKeyHistories(earlier, current));
+  assert.deepEqual(compareKeyHistories(earlier, current), first);
+  assert.deepEqual([earlier, current], inputs);
 });

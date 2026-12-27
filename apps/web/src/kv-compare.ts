@@ -54,35 +54,58 @@ export interface HistoryComparison {
 
 /** Compare two key histories, each read to the end of its run. */
 export function compareKeyHistories(earlier: KeyHistoryReading, current: KeyHistoryReading): HistoryComparison {
-  const owners = [...current.stores.map(store => store.owner), ...earlier.stores.map(store => store.owner).filter(owner => !current.stores.some(store => store.owner === owner))];
+  const previousStores = new Map(earlier.stores.map(store => [store.owner, store]));
+  const currentStores = new Map(current.stores.map(store => [store.owner, store]));
+  const owners = [...new Set([...currentStores.keys(), ...previousStores.keys()])];
   const stores = owners.map((owner): StoreComparison => {
-    const before = new Map(earlier.stores.find(store => store.owner === owner)?.keys.map(key => [key.key, key.segments]) ?? []);
-    const after = new Map(current.stores.find(store => store.owner === owner)?.keys.map(key => [key.key, key.segments]) ?? []);
+    const before = new Map(previousStores.get(owner)?.keys.map(key => [key.key, key.segments]) ?? []);
+    const after = new Map(currentStores.get(owner)?.keys.map(key => [key.key, key.segments]) ?? []);
     const keys = [...new Set([...before.keys(), ...after.keys()])].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
     return {
       owner,
       keys: keys.map(key => {
         const left = before.get(key) ?? [];
         const right = after.get(key) ?? [];
-        return { key, earlier: left, current: right, differences: [...differences("earlier", left, right), ...differences("current", right, left)] };
+        return { key, earlier: left, current: right, differences: differences(left, right) };
       }),
     };
   });
   return { stores, equal: stores.every(store => store.keys.every(key => key.differences.length === 0)) };
 }
 
-function differences(side: CompareSide, here: readonly KeySegment[], there: readonly KeySegment[]): SegmentDifference[] {
+function differences(earlier: readonly KeySegment[], current: readonly KeySegment[]): SegmentDifference[] {
+  const left = new Map(earlier.entries());
+  const right = new Map(current.entries());
+
+  // Reserve exact visible pairs first. Use hidden values for remaining visible
+  // segments before pairing hidden values with each other.
+  function match(leftVisible: boolean, rightVisible: boolean): void {
+    for (const [i, segment] of left) {
+      if (segment.visible !== leftVisible) continue;
+      for (const [j, other] of right) {
+        if (other.visible !== rightVisible || !equalSegments(segment, other)) continue;
+        left.delete(i);
+        right.delete(j);
+        break;
+      }
+    }
+  }
+  match(true, true);
+  match(true, false);
+  match(false, true);
+  match(false, false);
+
+  const remainingLeft = [...left.values()];
+  const remainingRight = [...right.values()];
   const result: SegmentDifference[] = [];
-  here.forEach((segment, index) => {
-    if (there.some(other => equalSegments(segment, other))) return;
-    result.push({ side, index, kind: kindOf(segment, there) });
-  });
+  for (const [index, segment] of left) result.push({ side: "earlier", index, kind: kindOf(segment, remainingRight) });
+  for (const [index, segment] of right) result.push({ side: "current", index, kind: kindOf(segment, remainingLeft) });
   return result;
 }
 
 function kindOf(segment: KeySegment, there: readonly KeySegment[]): DifferenceKind {
-  const sameStart = there.find(other => Number(other.start) === Number(segment.start));
-  if (sameStart) return sameValue(segment, sameStart) ? "end" : "value";
+  const sameStarts = there.filter(other => Number(other.start) === Number(segment.start));
+  if (sameStarts.length) return sameStarts.some(other => sameValue(segment, other)) ? "end" : "value";
   if (there.some(other => sameValue(segment, other) && sameEnd(segment, other))) return "start";
   return "only-here";
 }
@@ -99,7 +122,8 @@ function sameEnd(a: KeySegment, b: KeySegment): boolean {
 /** Equal stored values; a value that is not visible on either side matches any value. */
 function sameValue(a: KeySegment, b: KeySegment): boolean {
   if (!a.visible || !b.visible) return true;
-  return canonical(a.value ?? null) === canonical(b.value ?? null);
+  if (a.value === undefined || b.value === undefined) return a.value === b.value;
+  return canonical(a.value) === canonical(b.value);
 }
 
 /** A canonical encoding: object keys in code-point order, so `{ a, b }` and `{ b, a }` are equal. */
