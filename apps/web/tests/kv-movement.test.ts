@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import type { Observation } from "@distlab/contracts";
 import test from "node:test";
 import { isSharedStore } from "../src/architecture-view.ts";
 import { kvMovements } from "../src/kv-movement.ts";
@@ -38,4 +41,24 @@ test("both Cart expiries at t=31 have no caller", async () => {
   assert.deepEqual(cues.map(cue => [cue.kind, "node" in cue && cue.node]), [
     ["no-caller", "resource:kv:cart"], ["no-caller", "resource:kv:cart"],
   ]);
+});
+
+test("cues follow sequence, skip simulation and keep hidden operations absent", () => {
+  const change = { id: "a", sequence: 1, source: "shared", type: "kv.condition.failed" } as Observation;
+  const records: Observation[] = [
+    { ...change, id: "c", sequence: 3, source: "simulation" },
+    { ...change, id: "b", sequence: 2, source: "local", data: { redacted: true } },
+    change,
+  ];
+  assert.deepEqual(kvMovements(records, new Set(["shared"])), [
+    { observationId: "a", kind: "effect", node: "shared", effect: { writer: "shared", conditionFailed: true } },
+    { observationId: "b", kind: "kv", from: "local", to: "resource:kv:local", conditionFailed: true },
+  ]);
+});
+
+test("the module is pure: it names no DOM node, host timer, clock, or worker command", () => {
+  const source = fileURLToPath(new URL("../src/kv-movement.ts", import.meta.url));
+  const forbidden = /\b(?:Date\.now|performance\.now|setTimeout|setInterval|Math\.random|fetch|document|window|localStorage|sessionStorage|Worker|react|i18n|Messages)\b/;
+  const body = readFileSync(source, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  assert.doesNotMatch(body, forbidden);
 });

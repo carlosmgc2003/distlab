@@ -6,7 +6,8 @@ import { storedText } from "./records.ts";
 export interface StoreEffect {
   readonly key?: string;
   readonly operation?: string;
-  readonly writer: string;
+  readonly writer?: string;
+  readonly conditionFailed?: boolean;
 }
 
 export interface StoreCard {
@@ -21,14 +22,18 @@ export interface StoreCard {
   readonly effect?: StoreEffect;
 }
 
-/** The caller supplies only records through this observation. */
+/** A full history index may include causes beyond the reading position. */
 export function storeEffect(record: Observation, byId: ReadonlyMap<string, Observation>): StoreEffect {
   const key = storedText(record, "key");
+  const cause = record.causationId === undefined ? undefined : byId.get(record.causationId);
   const operation = record.type === "kv.read" ? "get" : record.type === "kv.expired" ? "expired" : storedText(record, "operation");
   return {
     ...(key === undefined ? {} : { key }),
     ...(operation === undefined ? {} : { operation }),
-    writer: writerOf(record, byId, record.source),
+    ...(record.type === "kv.condition.failed" ? { conditionFailed: true } : {}),
+    ...(record.type === "kv.expired" ? {} : {
+      writer: cause && cause.sequence <= record.sequence ? writerOf(record, byId, record.source) : record.source,
+    }),
   };
 }
 
@@ -51,7 +56,13 @@ export function storeCards(reading: KeyHistoryReading, byId: ReadonlyMap<string,
           ended.push({ ...entry(segment), cause: end.cause === "delete" ? "deleted" : end.cause, time: end.time });
         }
       } else if (shown.length < 4) {
-        shown.push({ ...entry(segment), ...(expiresAt === undefined ? {} : { remaining: (expiresAt - reading.time) / (expiresAt - start) }) });
+        if (expiresAt === undefined) {
+          shown.push(entry(segment));
+        } else {
+          const span = expiresAt - start;
+          const remaining = span <= 0 ? 0 : Math.min(1, Math.max(0, (expiresAt - reading.time) / span));
+          shown.push({ ...entry(segment), remaining });
+        }
       } else {
         more++;
       }
